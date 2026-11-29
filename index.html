@@ -562,7 +562,7 @@ dialog[autofocus]:focus{outline:none}
         <div class="fld s2"><label>Rok vydania</label><input name="year" type="text" inputmode="numeric" min="2015" max="2100" placeholder="2023"></div>
         <div class="fld s2"><label>Edícia</label><input name="edition" placeholder="2023-1"></div>
         <div class="fld s2"><label>Kód série</label><input name="code" class="mono" maxlength="6" placeholder="PEAA"></div>
-        <div class="fld s2"><label>Sériové číslo</label><input name="number" class="mono" placeholder="001234"></div>
+        <div class="fld s2"><label>Sériové číslo</label><input name="number" class="mono" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" placeholder="001234"></div>
         <div class="fld s2"><label>Počet kusov</label><input name="qty" type="text" inputmode="numeric" min="1" value="1"></div>
         <div class="fld s6"><label>Poznámka</label><textarea name="notes"></textarea></div>
       </div>
@@ -843,6 +843,7 @@ function showDups(d,why){const w=$('#dupWarn');if(!d.length){w.className='warn';
 function liveDupCheck(){const d=findDups(readForm());showDups(d,'Túto už v zbierke máš:')}
 function photoDupCheck(){if(!tmp.sig)return;const d=notes.filter(n=>n.sig&&n.id!==editing?.id&&simil(tmp.sig,n.sig)>=.86);if(d.length)showDups(d,'Fotka sa veľmi podobá na:')}
 ['name','code','number','edition','year','country'].forEach(k=>form.elements[k].addEventListener('input',liveDupCheck));
+form.elements.number.addEventListener('input',e=>{const v=e.target.value.replace(/\D/g,'');if(v!==e.target.value)e.target.value=v});
 
 editDlg.addEventListener('close',()=>{$('#fab').classList.remove('pop');$('#addBtn').classList.remove('pop')});
 form.addEventListener('submit',async e=>{
@@ -904,45 +905,83 @@ $('#dMinus').onclick=async()=>{const n=notes.find(x=>x.id===detailId);if((+n.qty
 $('#dDup').onclick=async()=>{const n=notes.find(x=>x.id===detailId);n.qty=(+n.qty||1)+1;await saveNote(n);render();updQty(n);toast(`Teraz máš ${n.qty} ks`)};
 
 /* ================== hľadanie podľa fotky ================== */
+/* ================== rozpoznávanie podľa obrázka (OpenCV) ================== */
+// porovnáva výrazné body motívu (budova, nápis) – ignoruje časti spoločné pre všetky nulovky (nula, vlajka, hologram)
+const CVJS='https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js';
+let cvLoading=null;
+// pozor: objekt cv sa správa ako Promise (má .then) – nikdy ním nerezolvovať
+function loadCV(){if(window.cv&&window.cv.Mat)return Promise.resolve(true);
+  if(!cvLoading)cvLoading=new Promise((res,rej)=>{if(isOffline()){rej(new Error('offline'));return}
+    const sc=document.createElement('script');sc.src=CVJS;sc.async=true;sc.onerror=()=>{sc.remove();cvLoading=null;rej(new Error('net'))};
+    sc.onload=async()=>{for(let i=0;i<400;i++){if(window.cv&&window.cv.Mat)return res(true);await wait(100)}cvLoading=null;rej(new Error('timeout'))};
+    document.head.appendChild(sc)});
+  return cvLoading}
+async function visFeats(src){const cv=window.cv,img=await loadImg(src),W=800,H=Math.round(img.height*W/img.width);
+  const c=document.createElement('canvas');c.width=W;c.height=H;c.getContext('2d').drawImage(img,0,0,W,H);
+  const m=cv.imread(c),g=new cv.Mat();cv.cvtColor(m,g,cv.COLOR_RGBA2GRAY);cv.equalizeHist(g,g);
+  const mask=cv.Mat.zeros(g.rows,g.cols,cv.CV_8U);cv.rectangle(mask,new cv.Point(Math.round(W*.34),0),new cv.Point(Math.round(W*.84),H),new cv.Scalar(255),-1);
+  const orb=new cv.ORB(1000),kp=new cv.KeyPointVector(),des=new cv.Mat();orb.detectAndCompute(g,mask,kp,des);
+  const n=des.rows,p=new Float32Array(n*2);for(let i=0;i<n;i++){const k=kp.get(i);p[i*2]=k.pt.x;p[i*2+1]=k.pt.y}
+  const d=new Uint8Array(des.data.slice(0,n*32));[m,g,mask,kp,des,orb].forEach(o=>o.delete());return {n,p,d}}
+function visMatch(q,t){const cv=window.cv;if(!q||!t||q.n<8||t.n<8)return 0;
+  const d1=cv.matFromArray(q.n,32,cv.CV_8U,Array.from(q.d)),d2=cv.matFromArray(t.n,32,cv.CV_8U,Array.from(t.d)),bf=new cv.BFMatcher(cv.NORM_HAMMING,false),mv=new cv.DMatchVectorVector();
+  bf.knnMatch(d1,d2,mv,2);const s=[],ds=[];
+  for(let i=0;i<mv.size();i++){const m=mv.get(i);if(m.size()<2)continue;const a=m.get(0),b=m.get(1);
+    if(a.distance<.75*b.distance){s.push(q.p[a.queryIdx*2],q.p[a.queryIdx*2+1]);ds.push(t.p[a.trainIdx*2],t.p[a.trainIdx*2+1])}}
+  let inl=0;if(s.length>=16){const sm=cv.matFromArray(s.length/2,1,cv.CV_32FC2,s),dm=cv.matFromArray(ds.length/2,1,cv.CV_32FC2,ds),mk=new cv.Mat();
+    const H=cv.findHomography(sm,dm,cv.RANSAC,5,mk);for(let i=0;i<mk.rows;i++)if(mk.data[i])inl++;[H,sm,dm,mk].forEach(o=>o.delete())}
+  [d1,d2,bf,mv].forEach(o=>o.delete());return inl}
+async function ensureVis(n){if(!n.front)return null;const fv=n.fv||0;if(n._vis&&n._vis.fv===fv)return n._vis;
+  const f=await visFeats(n.front);n._vis={fv,...f};try{const cur=await store.get(n.id);if(cur&&!cur._deleted){cur._vis=n._vis;await store.put(cur)}}catch(e){}return n._vis}
+
 $('#photoSearchBtn').onclick=async()=>{const f=await choosePhoto('Hľadať podľa fotky');if(!f)return;
   const src=await fileToData(f,1400),sig=await signature(src);
-  // podobnosť fotky prepočítaná na 0–100 % (úplne iná nulovka ≈ 0 %, tá istá ≈ 100 %)
-  const imgS=n=>n.sig?Math.max(0,Math.min(1,(simil(sig,n.sig)-.55)/.38)):null;
+  let ocrR=null,ocrSt='busy',vis=null,visSt='busy',visProg='';
+  const quickS=n=>n.sig?Math.max(0,Math.min(1,(simil(sig,n.sig)-.55)/.38)):null;
   const nameSim=(a,b)=>{a=norm(a);b=norm(b);if(!a||!b)return 0;if(a===b)return 1;
     if(Math.min(a.length,b.length)>5&&(a.includes(b)||b.includes(a)))return .95;
     const wa=new Set(a.split(/\s+/).filter(w=>w.length>2)),wb=new Set(b.split(/\s+/).filter(w=>w.length>2));
     const inter=[...wa].filter(w=>wb.has(w)).length,jac=inter/Math.max(1,new Set([...wa,...wb]).size);
     return Math.max(jac,1-lev(a,b)/Math.max(a.length,b.length))};
-  function score(n,r){const parts=[],why=[];const im=imgS(n);if(im!=null){parts.push([im,.45]);why.push('fotka '+Math.round(im*100)+' %')}
+  function score(n){const r=ocrR,parts=[],why=[];let visS=null;
+    if(vis&&vis.has(n.id)){const inl=vis.get(n.id);visS=Math.max(0,Math.min(1,(inl-6)/24));parts.push([visS,.55]);why.push(inl>=12?`obrázok sedí (${inl} bodov)`:'obrázok iný')}
+    else{const q=quickS(n);if(q!=null){parts.push([q,.45]);why.push('fotka '+Math.round(q*100)+' %')}}
     if(r){if(r.code&&r.number&&n.code===r.code&&compact(n.number)===compact(r.number))return {s:1,why:['sériové číslo sedí'],serial:true};
-      if(r.name&&n.name){const ns=nameSim(r.name,n.name);parts.push([ns,.35]);if(ns>.75)why.push('názov sedí')}
-      if(r.code&&n.code){const ok=n.code===r.code;parts.push([ok?1:0,.1]);if(ok)why.push('kód sedí')}
-      if(r.edition&&n.edition){const ok=norm(n.edition).replace(/\s/g,'')===norm(r.edition).replace(/\s/g,'');parts.push([ok?1:0,.05]);if(ok)why.push('edícia sedí')}
-      else if(r.year&&n.year){const ok=+n.year===+r.year;parts.push([ok?1:0,.05]);if(ok)why.push('rok sedí')}
-      if(r.country&&n.country){const ok=norm(n.country)===norm(r.country);parts.push([ok?1:0,.05]);if(ok)why.push('štát sedí')}}
-    if(!parts.length)return {s:0,why};const w=parts.reduce((a,p)=>a+p[1],0);return {s:parts.reduce((a,p)=>a+p[0]*p[1],0)/w,why}}
-  function show(r,ocrState){
-    const res=notes.map(n=>({n,...score(n,r)})).filter(x=>x.s>0||x.serial).sort((a,b)=>b.s-a.s).slice(0,6);
-    const best=res[0];let cls,txt,sub;
+      if(r.name&&n.name){const ns=nameSim(r.name,n.name);parts.push([ns,.3]);if(ns>.75)why.push('názov sedí')}
+      if(r.code&&n.code){const ok=n.code===r.code;parts.push([ok?1:0,.07]);if(ok)why.push('kód sedí')}
+      if(r.edition&&n.edition){const ok=norm(n.edition).replace(/\s/g,'')===norm(r.edition).replace(/\s/g,'');parts.push([ok?1:0,.04]);if(ok)why.push('edícia sedí')}
+      else if(r.year&&n.year){const ok=+n.year===+r.year;parts.push([ok?1:0,.04]);if(ok)why.push('rok sedí')}
+      if(r.country&&n.country){const ok=norm(n.country)===norm(r.country);parts.push([ok?1:0,.04]);if(ok)why.push('štát sedí')}}
+    if(!parts.length)return {s:0,why};const w=parts.reduce((a,p)=>a+p[1],0);let s=parts.reduce((a,p)=>a+p[0]*p[1],0)/w;
+    if(visS!=null&&visS>=.9)s=Math.max(s,.92);return {s,why}}
+  function show(){
+    const res=notes.map(n=>({n,...score(n)})).filter(x=>x.s>0||x.serial).sort((a,b)=>b.s-a.s).slice(0,6);
+    const best=res[0],busy=ocrSt==='busy'||visSt==='busy';let cls,txt,sub;
     if(!notes.length){cls='no';txt='Zbierka je zatiaľ prázdna';sub='Nie je s čím porovnávať.'}
-    else if(!best||(!r&&!notes.some(n=>n.sig))){cls='no';txt=r?'Zhodu som nenašiel':'Zatiaľ nemáš bankovky s fotkou';sub=r?'Vyzerá to tak, že túto ešte nemáš.':'Čakám na prečítanie textu z fotky…'}
+    else if(!best){cls='no';txt=busy?'Hľadám…':'Zhodu som nenašiel';sub=busy?'Porovnávam fotku so zbierkou.':'Vyzerá to tak, že túto ešte nemáš.'}
     else if(best.s>=.85){cls='yes';txt='Áno, túto už máš';sub=best.n.name+' · '+best.why.join(', ')+(+best.n.qty>1?' · máš '+best.n.qty+' ks':'')}
     else if(best.s>=.62){cls='maybe';txt='Možno ju máš – skontroluj';sub='Najpodobnejšia: '+best.n.name+(best.why.length?' ('+best.why.join(', ')+')':'')}
     else{cls='no';txt='Zhodu som nenašiel';sub='Vyzerá to tak, že túto ešte nemáš.'}
-    const read=r?[r.name,r.code&&(r.code+' '+(r.number||'')),r.edition,r.country].filter(Boolean).join(' · '):'';
+    const r=ocrR,read=r?[r.name,r.code&&(r.code+' '+(r.number||'')),r.edition,r.country].filter(Boolean).join(' · '):'';
+    const lines=[];
+    lines.push(visSt==='busy'?'Porovnávam obrázky'+(visProg?' '+visProg:'')+'…':visSt==='err'?'Presné porovnanie obrázkov ide len s internetom – použil som rýchle porovnanie.':'Obrázky porovnané.');
+    lines.push(ocrSt==='busy'?'Čítam text z fotky…':ocrSt==='err'?'Text z fotky sa bez internetu nedá prečítať.':read?`Prečítané: <b>${esc(read)}</b>`:'Text na fotke sa nepodarilo prečítať.');
     $('#pBody').innerHTML=`<img class="qimg" src="${src}">
       <div class="verdict show ${cls==='maybe'?'yes maybe':cls}" id="pVerdict"><div class="dot">${cls==='no'?IC.x:IC.check}</div><div>${esc(txt)}<small>${esc(sub)}</small></div></div>
-      <div class="ocrbar show ${ocrState==='busy'?'busy':''}" id="pOcr" style="margin-top:10px"><span class="ocr-ic">${IC.scan}</span><div style="flex:1;min-width:0"><span id="pOcrTxt">${
-        ocrState==='busy'?'Čítam údaje z fotky, výsledok ešte spresním…':ocrState==='err'?'Bez internetu sa údaje z fotky nedajú prečítať – porovnal som len fotku.':read?`Prečítané z fotky: <b>${esc(read)}</b>`:'Text na fotke sa nepodarilo prečítať – porovnal som len fotku.'}</span><div class="pbar ind"><i></i></div></div>
-        ${ocrState!=='busy'&&cls!=='yes'?`<button class="btn ghost" id="pAdd" style="padding:6px 10px">${IC.plus} Pridať</button>`:''}</div>
+      <div class="ocrbar show ${busy?'busy':''}" id="pOcr" style="margin-top:10px"><span class="ocr-ic">${IC.scan}</span><div style="flex:1;min-width:0"><span id="pOcrTxt">${lines.join('<br>')}</span><div class="pbar ind"><i></i></div></div>
+        ${!busy&&cls!=='yes'?`<button class="btn ghost" id="pAdd" style="padding:6px 10px">${IC.plus} Pridať</button>`:''}</div>
       ${res.length?`<h3 style="margin:18px 0 0">Najpodobnejšie v zbierke</h3><div class="matches">${res.map(({n,s,why})=>`<article class="card" data-id="${n.id}"><div class="thumb">${n.front?`<img decoding="async" src="${n.thumb||n.front}">`:ph(n)}<span class="pct">${Math.round(s*100)} %</span></div><div class="body"><h3>${esc(n.name)}</h3><p>${esc(why.join(' · ')||[n.code,n.year].filter(Boolean).join(' · '))}</p></div></article>`).join('')}</div>`:''}
-      <p style="color:var(--muted);font-size:13px;margin-top:14px">Percentá spájajú podobnosť fotky s údajmi prečítanými z bankovky (názov, kód, edícia, štát). Zhodné sériové číslo = 100 %.</p>`;
+      <p style="color:var(--muted);font-size:13px;margin-top:14px">Percentá spájajú porovnanie obrázka (motív, budova, nápis) s údajmi prečítanými z bankovky. Zhodné sériové číslo = 100 %.</p>`;
     const add=$('#pAdd');if(add)add.onclick=()=>{photoDlg.close();openEdit();tmp.front=src;tmp.sig=sig;refreshDrops();ocrIdle();
       if(r)for(const k of ['name','country','code','number','edition','year'])if(r[k]!=null&&r[k]!==''){const el=form.elements[k];el.value=r[k];el.classList.add('autofill')}
       $('#ocrTxt').textContent=read?'Údaje som doplnil z fotky. Skontroluj, či sedia.':'Doplň údaje alebo skús „Prečítať z fotky“.';liveDupCheck()}}
-  show(null,'busy');photoDlg.showModal();
-  let r=null,err=false;try{r=await readNote(src)}catch(e){err=true}
-  if(!photoDlg.open)return;show(r||{},err?'err':'done')};
+  show();photoDlg.showModal();
+  const ocrP=readNote(src).then(r=>{ocrR=r||{};ocrSt='done'},()=>{ocrR={};ocrSt='err'}).then(()=>photoDlg.open&&show());
+  const visP=(async()=>{try{await loadCV();const q=await visFeats(src),m=new Map(),list=notes.filter(n=>n.front);let k=0,last=0;
+      for(const n of list){if(!photoDlg.open)return;const t=await ensureVis(n);m.set(n.id,visMatch(q,t));k++;
+        if(performance.now()-last>250){last=performance.now();visProg=k+'/'+list.length;show();await wait(0)}}
+      vis=m;visSt='done'}catch(e){console.error(e);visSt='err'}if(photoDlg.open)show()})();
+  await Promise.all([ocrP,visP])};
 $('#pBody').addEventListener('click',e=>{const a=e.target.closest('[data-open]');if(a){e.preventDefault();openDetail(a.dataset.open,a)}});
 $('#pBody').addEventListener('click',e=>{const c=e.target.closest('.card');if(c)openDetail(c.dataset.id,c)});
 
@@ -1042,7 +1081,7 @@ async function readNote(src,onStatus){
 
 /* ================== zálohy ================== */
 $('#menuBtn').onclick=()=>menuDlg.showModal();
-$('#exportBtn').onclick=()=>{const b=new Blob([JSON.stringify({app:'nulovky',v:1,date:new Date().toISOString(),notes})],{type:'application/json'});
+$('#exportBtn').onclick=()=>{const b=new Blob([JSON.stringify({app:'nulovky',v:1,date:new Date().toISOString(),notes:notes.map(({_vis,...x})=>x)})],{type:'application/json'});
   const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=`nulovky-zaloha-${new Date().toISOString().slice(0,10)}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);toast('Záloha uložená')};
 $('#importBtn').onclick=()=>$('#importInput').click();
 $('#importInput').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;
@@ -1195,7 +1234,7 @@ function scheduleBackup(){if(!fsHandle)return;clearTimeout(fsDeb);fsDeb=setTimeo
 async function writeBackup(){if(!fsHandle)return;
   try{if((await fsHandle.queryPermission({mode:'readwrite'}))!=='granted'){fsNeedPerm=true;updFsUI();return}
     fsNeedPerm=false;const w=await fsHandle.createWritable();
-    await w.write(new Blob([JSON.stringify({app:'nulovky',v:1,date:new Date().toISOString(),notes})],{type:'application/json'}));await w.close();
+    await w.write(new Blob([JSON.stringify({app:'nulovky',v:1,date:new Date().toISOString(),notes:notes.map(({_vis,...x})=>x)})],{type:'application/json'}));await w.close();
     try{localStorage.setItem('nulovky-fs-last',Date.now())}catch(e){}updFsUI()}
   catch(e){console.error(e);if(e.name==='NotFoundError'){toast('Súbor so zálohou sa nenašiel – vyber ho znova');fsHandle=null;await fsDB('readwrite',st=>st.delete('file'));updFsUI()}}}
 if(FS_OK){
