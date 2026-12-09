@@ -611,7 +611,7 @@ dialog[autofocus]:focus{outline:none}
   </div>
 </dialog>
 
-<dialog id="askDlg" class="sheet"><div class="db" style="padding:24px"><p id="askTxt" style="margin:0 0 18px;font-size:16px"></p><div style="display:flex;gap:10px;justify-content:flex-end"><button class="btn ghost" id="askNo">Zrušiť</button><button class="btn primary" id="askYes">Áno</button></div></div></dialog>
+<dialog id="askDlg" class="sheet"><div class="db" style="padding:24px"><p id="askTxt" style="margin:0 0 18px;font-size:16px"></p><div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap"><button class="btn ghost" id="askNo">Zrušiť</button><button class="btn ghost" id="askAlt" hidden></button><button class="btn primary" id="askYes">Áno</button></div></div></dialog>
 <dialog id="srcDlg" class="sheet"><div class="db" style="padding:22px">
   <h3 id="srcTitle">Pridať fotku</h3>
   <ul class="menu">
@@ -705,7 +705,7 @@ const esc=s=>(s??'').toString().replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','
 const norm=s=>(s??'').toString().normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase().trim();
 const compact=s=>norm(s).replace(/[^a-z0-9]/g,'');
 const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
-function ask(t,o={}){return new Promise(r=>{$('#askTxt').textContent=t;const d=$('#askDlg');d.classList.toggle('danger',!!o.danger);$('#askYes').textContent=o.yes||'Áno';$('#askNo').textContent=o.no||'Zrušiť';const done=v=>{d.close();setTimeout(()=>r(v),200)};$('#askYes').onclick=()=>done(true);$('#askNo').onclick=()=>done(false);d.oncancel=()=>r(false);d.showModal()})}
+function ask(t,o={}){return new Promise(r=>{$('#askTxt').textContent=t;const d=$('#askDlg');d.classList.toggle('danger',!!o.danger);$('#askYes').textContent=o.yes||'Áno';$('#askNo').textContent=o.no||'Zrušiť';const al=$('#askAlt');al.hidden=!o.alt;al.textContent=o.alt||'';const done=v=>{d.close();setTimeout(()=>r(v),200)};$('#askYes').onclick=()=>done(true);$('#askNo').onclick=()=>done(false);al.onclick=()=>done('alt');d.oncancel=()=>r(false);d.showModal()})}
 function toast(t){const e=$('#toast');e.textContent=t;e.classList.add('show');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('show'),2400)}
 function lev(a,b){if(a===b)return 0;const m=a.length,n=b.length;if(!m)return n;if(!n)return m;let p=Array.from({length:n+1},(_,i)=>i);
   for(let i=1;i<=m;i++){const c=[i];for(let j=1;j<=n;j++)c[j]=Math.min(p[j]+1,c[j-1]+1,p[j-1]+(a[i-1]===b[j-1]?0:1));p=c}return p[n]}
@@ -804,10 +804,10 @@ function openEdit(n=null,origin){
   tmp={front:n?.front||null,back:n?.back||null,sig:n?.sig||null};
   if(n)for(const k of['name','country','place','code','number','edition','year','cond','qty','price','source','tags','notes'])if(form.elements[k])form.elements[k].value=n[k]??'';
   if(!n){const q=$('#q').value.trim();if(q&&!notes.some(x=>matchesQuery(x,q))){if(/^[a-z]{4}\b/i.test(q)&&q.length<=12)form.elements.code.value=q.slice(0,4).toUpperCase();else form.elements.name.value=q}}
-  refreshDrops();ocrRun++;ocrIdle();form.querySelectorAll('.autofill').forEach(e=>e.classList.remove('autofill'));origin?showFrom(editDlg,origin):editDlg.showModal()}
+  photoDups=[];pdRun++;refreshDrops();ocrRun++;ocrIdle();form.querySelectorAll('.autofill').forEach(e=>e.classList.remove('autofill'));origin?showFrom(editDlg,origin):editDlg.showModal()}
 function bindDrop(el,key){
   const pick=async()=>{const f=await choosePhoto(key==='front'?'Fotka prednej strany':'Fotka zadnej strany');f&&setPhoto(f,key)};
-  el.addEventListener('click',e=>{if(e.target.closest('.rm')){tmp[key]=null;if(key==='front'){tmp.sig=null;ocrRun++;ocrIdle()}refreshDrops();return}pick()});
+  el.addEventListener('click',e=>{if(e.target.closest('.rm')){tmp[key]=null;if(key==='front'){tmp.sig=null;ocrRun++;ocrIdle();photoDups=[];pdRun++;showDups()}refreshDrops();return}pick()});
   el.addEventListener('dragover',e=>{e.preventDefault();el.classList.add('over')});
   el.addEventListener('dragleave',()=>el.classList.remove('over'));
   el.addEventListener('drop',e=>{e.preventDefault();el.classList.remove('over');const f=e.dataTransfer.files[0];f&&setPhoto(f,key)})}
@@ -834,14 +834,24 @@ function readForm(){const f=form.elements,o={};
   for(const k of['name','country','code','number','edition','notes'])o[k]=f[k].value.trim();
   o.code=o.code.toUpperCase();o.number=o.number.toUpperCase();
   o.year=f.year.value?+f.year.value:null;o.qty=Math.max(1,+f.qty.value||1);return o}
-function findDups(o){return notes.filter(n=>n.id!==editing?.id&&(
-  (o.code&&o.number&&n.code===o.code&&n.number===o.number)||
+function findDups(o){const nn=norm(o.name);return notes.filter(n=>n.id!==editing?.id&&(
+  (o.code&&o.number&&n.code===o.code&&compact(n.number)===compact(o.number))||
   (o.code&&n.code===o.code&&norm(n.edition)===norm(o.edition)&&(o.edition||!o.number))||
-  (o.name&&norm(n.name)===norm(o.name)&&(!o.year||!n.year||n.year===o.year)&&(!o.country||!n.country||norm(n.country)===norm(o.country)))))}
-function showDups(d,why){const w=$('#dupWarn');if(!d.length){w.className='warn';return}
-  w.className='warn show';w.innerHTML=IC.warn+`<span>${why} <b>${d.map(n=>esc(n.name)+(n.code?' ('+esc(n.code)+')':'')).join(', ')}</b>. Ak ju chceš mať 2×, môžeš len zvýšiť počet kusov.</span>`}
-function liveDupCheck(){const d=findDups(readForm());showDups(d,'Túto už v zbierke máš:')}
-function photoDupCheck(){if(!tmp.sig)return;const d=notes.filter(n=>n.sig&&n.id!==editing?.id&&simil(tmp.sig,n.sig)>=.86);if(d.length)showDups(d,'Fotka sa veľmi podobá na:')}
+  (nn&&n.name&&(norm(n.name)===nn||(nn.length>6&&lev(norm(n.name),nn)/Math.max(nn.length,norm(n.name).length)<.15))
+    &&(!o.year||!n.year||+n.year===+o.year)&&(!o.edition||!n.edition||norm(n.edition)===norm(o.edition))&&(!o.country||!n.country||norm(n.country)===norm(o.country)))))}
+// zhody podľa fotky (presné porovnanie obrázkov, keď je dostupné)
+let photoDups=[],pdRun=0;
+const allDups=()=>{const m=new Map();for(const n of [...findDups(readForm()),...photoDups])if(n.id!==editing?.id&&notes.includes(n))m.set(n.id,n);return [...m.values()]};
+function showDups(){const w=$('#dupWarn'),d=allDups();if(!d.length){w.className='warn';return}
+  const byPhoto=d.every(n=>photoDups.includes(n))&&photoDups.length;
+  w.className='warn show';w.innerHTML=IC.warn+`<span><b>Túto už máš!</b> ${byPhoto?'Fotka sa zhoduje s':'V zbierke je'}: <b>${d.map(n=>esc(n.name)+(+n.qty>1?' ('+n.qty+' ks)':'')).join(', ')}</b>. Pri uložení ti ponúknem pridať k nej ďalší kus.</span>`}
+function liveDupCheck(){showDups()}
+async function photoDupCheck(){if(!tmp.front)return;const run=++pdRun;
+  photoDups=tmp.sig?notes.filter(n=>n.sig&&n.id!==editing?.id&&simil(tmp.sig,n.sig)>=.92):[];showDups();
+  try{await loadCV();if(run!==pdRun)return;const q=await visFeats(tmp.front),hits=[];
+    for(const n of notes){if(!n.front||n.id===editing?.id)continue;if(run!==pdRun||!editDlg.open)return;
+      const t=await ensureVis(n);if(visMatch(q,t)>=20)hits.push(n)}
+    if(run===pdRun){photoDups=hits;showDups()}}catch(e){}}
 ['name','code','number','edition','year','country'].forEach(k=>form.elements[k].addEventListener('input',liveDupCheck));
 form.elements.number.addEventListener('input',e=>{const v=e.target.value.replace(/\D/g,'');if(v!==e.target.value)e.target.value=v});
 
@@ -849,6 +859,10 @@ editDlg.addEventListener('close',()=>{$('#fab').classList.remove('pop');$('#addB
 form.addEventListener('submit',async e=>{
   if(e.submitter?.value!=='save'){e.preventDefault();editDlg.close();return}
   e.preventDefault();const o=readForm();if(!o.name){form.elements.name.focus();return}
+  if(!editing){const d=allDups();if(d.length){const ex=d[0];
+    const a=await ask(`Túto bankovku už máš: „${ex.name}“${+ex.qty>1?' ('+ex.qty+' ks)':''}. Chceš k nej pridať ďalší kus?`,{yes:'Pridať +1 kus',alt:'Uložiť ako novú',no:'Späť'});
+    if(a===false)return;
+    if(a===true){ex.qty=(+ex.qty||1)+1;await saveNote(ex);editDlg.close();render();toast(`Teraz máš ${ex.qty} ks – ${ex.name}`);return}}}
   const photos=!editing||editing.front!==tmp.front||editing.back!==tmp.back;
   const n={...(editing||{id:uid(),added:Date.now()}),...o,front:tmp.front,back:tmp.back,sig:tmp.sig,thumb:tmp.front?(editing&&editing.front===tmp.front&&editing.thumb?editing.thumb:await makeThumb(tmp.front)):null};
   await saveNote(n,photos);const i=notes.findIndex(x=>x.id===n.id);i>=0?notes[i]=n:notes.push(n);
